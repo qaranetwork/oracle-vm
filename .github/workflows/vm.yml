@@ -1,0 +1,53 @@
+name: Creer VM Oracle gratuite
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  essai:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer et configurer OCI
+        run: |
+          pip install -q oci-cli
+          mkdir -p ~/.oci
+          echo "${{ secrets.OCI_KEY }}" > ~/.oci/key.pem
+          echo "${{ secrets.SSH_PUB }}" > ~/ssh.pub
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${{ secrets.OCI_USER }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY }}
+          region=eu-paris-1
+          key_file=~/.oci/key.pem
+          EOF
+          oci setup repair-file-permissions --file ~/.oci/config
+          oci setup repair-file-permissions --file ~/.oci/key.pem
+
+      - name: Creer la meilleure VM disponible
+        env:
+          T: ${{ secrets.OCI_TENANCY }}
+        run: |
+          EXIST=$(oci compute instance list -c $T --display-name n8n --query "length(data[?\"lifecycle-state\"!='TERMINATED'])" --raw-output)
+          if [[ "$EXIST" =~ ^[1-9] ]]; then echo "Serveur deja cree."; exit 0; fi
+          AD=$(oci iam availability-domain list -c $T --query 'data[0].name' --raw-output)
+          SUBNET=$(oci network subnet list -c $T --query 'data[0].id' --raw-output)
+          IMG=$(oci compute image list -c $T --operating-system "Canonical Ubuntu" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --query 'data[0].id' --raw-output)
+          for CFG in "2 12" "1 6"; do
+            set -- $CFG
+            echo "Essai $1 OCPU / $2 Go..."
+            if oci compute instance launch -c $T --availability-domain "$AD" --display-name n8n \
+              --shape VM.Standard.A1.Flex --shape-config "{\"ocpus\":$1,\"memoryInGBs\":$2}" \
+              --image-id $IMG --subnet-id $SUBNET --assign-public-ip true \
+              --ssh-authorized-keys-file ~/ssh.pub >/dev/null 2>/tmp/err; then
+              echo "SERVEUR CREE : $1 OCPU / $2 Go"; exit 0
+            fi
+            grep -o '"message": "[^"]*"' /tmp/err || true
+          done
+          echo "Pas de place pour l'instant, prochain essai dans 10 min."
